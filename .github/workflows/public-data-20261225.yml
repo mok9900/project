@@ -1,0 +1,109 @@
+name: Public data availability and download
+on:
+  push:
+    branches: ['research/public-data-20261225']
+    paths: ['.github/workflows/public-data-20261225.yml']
+permissions:
+  contents: read
+jobs:
+  retrieve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install ordinary browser
+        run: |
+          python -m pip install playwright
+          python -m playwright install --with-deps chromium
+      - name: Retrieve permitted public data
+        shell: bash
+        run: |
+          mkdir -p evidence
+          python - <<'PY'
+          from playwright.sync_api import sync_playwright, TimeoutError
+          import pathlib, csv, io, hashlib, json, re
+          E=pathlib.Path('evidence')
+          target='https://www.data.go.kr/data/15117987/fileData.do'
+          records={}
+          def write_record(name,value):
+              records[name]=value
+              print(name, json.dumps(value,ensure_ascii=False),flush=True)
+          def validate(path):
+              raw=path.read_bytes()
+              for encoding in ['utf-8-sig','cp949','euc-kr']:
+                  try:
+                      text=raw.decode(encoding)
+                      rows=list(csv.reader(io.StringIO(text)))
+                      if len(rows)<1000 or len(rows[0])<6 or not any('활동처명' in x or '수요처명' in x for x in rows[0]): continue
+                      hits=[r for r in rows[1:] if any('펀그라운드' in x.replace(' ','') or '도농공원문화체육시설' in x.replace(' ','') or ('남양주' in ' '.join(r) and ('미금로76' in x.replace(' ','') or '남양주도시공사' in x.replace(' ',''))) for x in r)]
+                      write_record('csv',{'rows':len(rows)-1,'columns':rows[0],'encoding':encoding,'size':len(raw),'sha256':hashlib.sha256(raw).hexdigest(),'matches':hits,'file':path.name})
+                      return True
+                  except (UnicodeError,csv.Error): pass
+              write_record('invalid_download',{'bytes':len(raw)})
+              path.unlink()
+              return False
+          with sync_playwright() as p:
+              browser=p.chromium.launch()
+              ctx=browser.new_context(accept_downloads=True,locale='ko-KR')
+              page=ctx.new_page()
+              try:
+                  response=page.goto(target,wait_until='domcontentloaded',timeout=35000)
+                  body=page.locator('body').inner_text(timeout=12000)
+                  write_record('portal',{'http':response.status if response else None,'title':page.title(),'url':page.url,'dataset': '자원봉사 나눔 수요처' in body,'date20261112': '20261112' in body or '2026-11-12' in body})
+                  c=page.get_by_text('다운로드',exact=True)
+                  visible=[c.nth(i) for i in range(c.count()) if c.nth(i).is_visible()]
+                  print('visible download controls:',len(visible),flush=True)
+                  if '자원봉사 나눔 수요처' in body and visible and not re.search('로봇이 아닙니다|CAPTCHA',body,re.I):
+                      for attempt in range(2):
+                          try:
+                              with page.expect_download(timeout=25000) as d:
+                                  visible[0].click(timeout=8000)
+                              dl=d.value
+                              path=E/'volunteer-demand-20261112.csv'
+                              dl.save_as(path)
+                              print('download filename',dl.suggested_filename,flush=True)
+                              if validate(path): break
+                          except TimeoutError:
+                              print('download not yet received; visible page:',page.locator('body').inner_text()[-1400:],flush=True)
+                              dialogs=page.get_by_role('dialog')
+                              if not dialogs.count(): break
+                              inside=dialogs.first.get_by_text('다운로드',exact=True)
+                              if not inside.count() or not inside.first.is_visible(): break
+                              visible=[inside.first]
+                  else:
+                      print('No appropriate download control or challenge present',flush=True)
+              except Exception as exc: write_record('portal_error',str(exc)[:1000])
+              urls={
+                '1365':'https://www.1365.go.kr/vols/main.do',
+                'local_directory':'https://www.nyjvc.or.kr/bbs?cate=h&table=mn02_05_02',
+                'dovol':'https://www.youth.go.kr/',
+                'dovol_search':'https://www.youth.go.kr/m/dvl/ey/vlntwkAct/vlntwkActRcritAreaLst.mo',
+                'catalog':'https://www.data.go.kr/catalog/15117987/fileData.json',
+                'official_program':'https://www.nyj.go.kr/youth/fun/613?action=read&action-value=d0c3517b712eb5bbd5a05ac53cfdb032'
+              }
+              for key,url in urls.items():
+                  try:
+                      response=page.goto(url,wait_until='domcontentloaded',timeout=25000)
+                      body=page.locator('body').inner_text(timeout=10000)
+                      links=page.get_by_role('link').all()
+                      useful=[]
+                      for link in links:
+                          try:
+                              label=link.inner_text(timeout=500)
+                              if any(s in label for s in ('자원봉사 dovol 터전','봉사활동 찾기','수요처','활동처 조회','터전 검색','터전 조회')):
+                                  useful.append({'text':label.strip()[:120],'href':link.get_attribute('href')})
+                          except Exception: pass
+                      write_record(key,{'http':response.status if response else None,'page_title':page.title(),'url':page.url,'links':useful[:30],'relevant_lines':[x[:250] for x in body.splitlines() if any(v in x for v in ('펀그라운드 다산','1365','나이스','NEIS','ONE-PIECE','봉사활동 시간 부여','미금로76','미금로 76'))][:30]})
+                  except Exception as exc: write_record(key+'_error',str(exc)[:500])
+              browser.close()
+          (E/'report.json').write_text(json.dumps(records,ensure_ascii=False,indent=2),encoding='utf-8')
+          PY
+      - name: Upload verified public research
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: public-data-evidence
+          path: evidence/
+          retention-days: 7
