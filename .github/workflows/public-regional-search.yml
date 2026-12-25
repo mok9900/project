@@ -1,0 +1,82 @@
+name: Final regional registration and open volunteer checks
+on:
+  push:
+    branches: ['research/public-data-20261225']
+    paths: ['.github/workflows/public-regional-search.yml']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - run: pip install playwright && playwright install --with-deps chromium
+      - name: Confirm official searches with correct region
+        run: |
+          mkdir -p evidence
+          python - <<'PY'
+          from playwright.sync_api import sync_playwright
+          import json,re,pathlib
+          from urllib.parse import urljoin
+          out={}
+          def clean(url):
+              return re.sub(r';jsessionid=[^?&#/]+','',url,flags=re.I)
+          def report(key,val):
+              out[key]=val; print(key,json.dumps(val,ensure_ascii=False),flush=True)
+          def go(page,url):
+              res=page.goto(url,wait_until='domcontentloaded',timeout=40000)
+              page.locator('body').wait_for()
+              return res.status if res else None
+          def wait(page):
+              try: page.wait_for_load_state('networkidle',timeout=12000)
+              except Exception: pass
+          def result(page,target):
+              body=page.locator('body').inner_text(timeout=15000)
+              return {'title':page.title(),'url':clean(page.url),'query':target,'matches_or_messages':[x[:240] for x in body.splitlines() if re.search('펀그라운드|정약용도서관|총.*건|검색결과|조회결과|검색 결과|조회.*없|등록.*없|남양주',x)][:45],'rows':page.locator('tbody tr').count()}
+          with sync_playwright() as p:
+              b=p.chromium.launch()
+              ctx=b.new_context(locale='ko-KR')
+              page=ctx.new_page()
+              try:
+                  s=go(page,'https://www.1365.go.kr/vols/P9140/srvcinfo/volsDnttInfo.do')
+                  page.locator('#srchSido').select_option(label='경기도')
+                  page.locator('#srchSigu option').filter(has_text='남양주시').wait_for(state='attached',timeout=15000)
+                  page.locator('#srchSigu').select_option(label='남양주시')
+                  for target in ('펀그라운드','정약용도서관'):
+                      page.locator('#srchDnttNm').fill(target)
+                      report('1365_query_'+target,{'sido':page.locator('#srchSido option:checked').inner_text(),'sigu':page.locator('#srchSigu option:checked').inner_text(),'query':page.locator('#srchDnttNm').input_value()})
+                      page.locator('#btnSearch').click();wait(page)
+                      report('1365_'+target,result(page,target))
+              except Exception as e: report('1365_error',str(e)[:800])
+              try:
+                  s=go(page,'https://youth.go.kr/youth/dvl/ey/fcltyGrp/vlntwkActFcltyGrpLstForm2.yt?curMenuSn=1591')
+                  field=page.locator('#sFcltyGrpNm')
+                  form=page.locator('form').filter(has=field)
+                  if form.count()!=1: raise RuntimeError('facility form ambiguous')
+                  page.locator('#sAreaCode').select_option(label='경기도')
+                  btn=form.get_by_role('button',name='검색',exact=True)
+                  if btn.count()!=1: raise RuntimeError('facility search button ambiguous')
+                  for target in ('펀그라운드','남양주시청소년수련관'):
+                      field.fill(target)
+                      report('dovol_query_'+target,{'area':page.locator('#sAreaCode option:checked').inner_text(),'query':field.input_value()})
+                      btn.click();wait(page)
+                      report('dovol_'+target,result(page,target))
+              except Exception as e: report('dovol_error',str(e)[:800])
+              try:
+                  for num in (6,7):
+                      s=go(page,f'https://www.nyjvc.or.kr/page?p={num}&sub=sub02_02')
+                      data=page.locator('a').evaluate_all("(es)=>es.map(e=>({text:e.innerText.trim(),href:e.getAttribute('href')}))")
+                      relevant=[{'text':x['text'][:700],'href':urljoin(page.url,x['href']) if x.get('href') and not x['href'].startswith(('javascript:','#')) else None} for x in data if re.search('청소년.*도서관|도서관.*청소년|정약용도서관|다함께돌봄센터13호점',x['text'])]
+                      report('recruit_page_'+str(num),{'status':s,'links':relevant[:20]})
+              except Exception as e: report('recruit_error',str(e)[:800])
+              b.close()
+          pathlib.Path('evidence/regional-report.json').write_text(json.dumps(out,ensure_ascii=False,indent=2),encoding='utf-8')
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: regional-volunteer-evidence
+          path: evidence/
+          retention-days: 7
