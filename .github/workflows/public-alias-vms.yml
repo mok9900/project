@@ -1,0 +1,74 @@
+name: Cross-check alternative registry names
+on:
+  push:
+    branches: ['research/public-data-20261225']
+    paths: ['.github/workflows/public-alias-vms.yml']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - run: pip install playwright && playwright install --with-deps chromium
+      - name: Search alternate names and VMS
+        run: |
+          mkdir -p evidence
+          python - <<'PY'
+          from playwright.sync_api import sync_playwright
+          import json,pathlib,re
+          out={}
+          def report(k,v):
+              out[k]=v;print(k,json.dumps(v,ensure_ascii=False),flush=True)
+          def wait(page):
+              try: page.wait_for_load_state('networkidle',timeout=10000)
+              except Exception: pass
+          def result(page,pattern):
+              body=page.locator('body').inner_text(timeout=15000)
+              return {'title':page.title(),'lines':[x[:250] for x in body.splitlines() if re.search(pattern,x)][:50]}
+          with sync_playwright() as p:
+              b=p.chromium.launch()
+              page=b.new_page(locale='ko-KR')
+              try:
+                  res=page.goto('https://youth.go.kr/youth/dvl/ey/fcltyGrp/vlntwkActFcltyGrpLstForm2.yt?curMenuSn=1591',wait_until='commit',timeout=45000)
+                  field=page.locator('#sFcltyGrpNm');field.wait_for(timeout=20000)
+                  form=page.locator('form').filter(has=field);btn=form.get_by_role('button',name='검색',exact=True)
+                  page.locator('#sAreaCode').select_option(label='경기도')
+                  for name in ('남양주도시공사','다산','도농공원'):
+                      field.fill(name);btn.click();wait(page)
+                      report('dovol_'+name,result(page,'남양주|다산|도농|펀그라운드|없습니다|총.*건'))
+              except Exception as e: report('dovol_error',str(e)[:600])
+              try:
+                  for i,(field_name,query) in enumerate([('name','펀그라운드'),('name','남양주도시공사'),('address','미금로 76')]):
+                      if i==0:
+                          try:
+                              res=page.goto('https://www.vms.or.kr/partspace/inquiry.do',wait_until='commit',timeout=45000)
+                              page.get_by_placeholder('예) 복지관',exact=True).wait_for(timeout=20000)
+                          except Exception:
+                              res=page.goto('https://vms.or.kr/partspace/inquiry.do',wait_until='commit',timeout=45000)
+                              page.get_by_placeholder('예) 복지관',exact=True).wait_for(timeout=20000)
+                          report('vms_page',{'http':res.status if res else None,'title':page.title()})
+                      center=page.get_by_placeholder('예) 복지관',exact=True);address=page.get_by_placeholder('예) 역삼동',exact=True)
+                      f=page.locator('form').filter(has=center)
+                      if f.count()!=1: raise RuntimeError('ambiguous VMS form')
+                      center.fill(query if field_name=='name' else '');address.fill(query if field_name=='address' else '')
+                      btn=f.get_by_text('검색',exact=True)
+                      if btn.count()!=1 or not btn.first.is_visible(): btn=f.get_by_role('button',name='검색',exact=True)
+                      if btn.count()!=1 or not btn.first.is_visible():
+                          report('vms_controls',f.locator('a,button,input').evaluate_all("(es)=>es.filter(e=>e.getClientRects().length).map(e=>({tag:e.tagName,id:e.id,name:e.name,type:e.type,text:e.textContent.trim().slice(0,80)}))"))
+                          raise RuntimeError('VMS search control ambiguous')
+                      report('vms_input_'+query,{'center':center.input_value(),'address':address.input_value()})
+                      btn.first.click();wait(page)
+                      report('vms_'+query,result(page,'총.*건|없습니다|펀그라운드|남양주도시공사|미금로.?76|남양주'))
+              except Exception as e: report('vms_error',str(e)[:700])
+              b.close()
+          pathlib.Path('evidence/alias-vms-report.json').write_text(json.dumps(out,ensure_ascii=False,indent=2),encoding='utf-8')
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: alias-vms-verification
+          path: evidence/
+          retention-days: 7
