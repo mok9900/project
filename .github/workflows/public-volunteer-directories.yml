@@ -1,0 +1,113 @@
+name: Public volunteer directory verification
+on:
+  push:
+    branches: ['research/public-data-20261225']
+    paths: ['.github/workflows/public-volunteer-directories.yml']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - name: Browser setup
+        run: |
+          pip install playwright
+          playwright install --with-deps chromium
+      - name: Verify official directories
+        run: |
+          mkdir -p evidence
+          python - <<'PY'
+          from playwright.sync_api import sync_playwright
+          import re,json,pathlib
+          from urllib.parse import urljoin,urlparse
+          out={}
+          def report(name,value):
+              out[name]=value
+              print(name,json.dumps(value,ensure_ascii=False),flush=True)
+          def navigate(page,url):
+              response=page.goto(url,wait_until='commit',timeout=45000)
+              page.locator('body').wait_for(timeout=20000)
+              return response.status if response else None
+          def links(page,pattern):
+              return page.locator('a').evaluate_all("(els) => els.map(e=>({text:e.textContent.trim(),href:e.getAttribute('href')}))") if pattern is None else [v for v in page.locator('a').evaluate_all("(els) => els.map(e=>({text:e.textContent.trim(),href:e.getAttribute('href')}))") if re.search(pattern,v['text'],re.I)]
+          def forms(page):
+              return page.locator("input:not([type=hidden]),select,button").evaluate_all("(els)=>els.filter(e=>e.getClientRects().length).map(e=>({tag:e.tagName,type:e.type,name:e.name,id:e.id,placeholder:e.placeholder,title:e.title,text:e.tagName==='BUTTON'?e.textContent.trim().slice(0,80):undefined,options:e.tagName==='SELECT'?Array.from(e.options).map(o=>o.textContent.trim()).slice(0,30):undefined}))")
+          def safe_link(ref,page):
+              h=ref.get('href') or ''
+              if h.startswith(('javascript:','#')): return None
+              u=urljoin(page.url,h)
+              if urlparse(u).scheme=='https' and urlparse(u).hostname in ('www.youth.go.kr','youth.go.kr','www.1365.go.kr','1365.go.kr'):
+                  return u
+          def search(page,key):
+              fld=page.locator("input[type=text]:visible,input[type=search]:visible")
+              candidates=[]
+              for i in range(fld.count()):
+                  x=fld.nth(i)
+                  label=' '.join((x.get_attribute(a) or '') for a in ('placeholder','title','name','id','aria-label'))
+                  if re.search(r'터전|기관|검색어|검색|keyword|srch|search',label,re.I): candidates.append(x)
+              if len(candidates)!=1:
+                  report(key+'_not_searched',{'candidate_count':len(candidates),'controls':forms(page)[:50]})
+                  return
+              field=candidates[0]
+              btn=page.get_by_role('button',name='검색',exact=True)
+              if btn.count()!=1 or not btn.first.is_visible():
+                  alt=page.get_by_text('검색',exact=True)
+                  if alt.count()!=1 or not alt.first.is_visible():
+                      report(key+'_not_searched',{'reason':'unique search submit not found','controls':forms(page)[:50]})
+                      return
+                  btn=alt
+              field.fill('펀그라운드')
+              btn.first.click(timeout=10000)
+              # Wait for search result table or result message using normal UI.
+              try: page.wait_for_load_state('networkidle',timeout=12000)
+              except Exception: pass
+              body=page.locator('body').inner_text(timeout=12000)
+              report(key+'_search',{'url':page.url,'title':page.title(),'lines':[l[:250] for l in body.splitlines() if re.search('펀그라운드|검색결과|등록된.*없|조회된.*없|총.*건|총.*개|남양주',l)][:45],'table_rows':page.locator('tbody tr').count()})
+          with sync_playwright() as p:
+              browser=p.chromium.launch()
+              ctx=browser.new_context(locale='ko-KR')
+              page=ctx.new_page()
+              try:
+                  status=navigate(page,'https://www.youth.go.kr/')
+                  page.get_by_text('활동기관 안내',exact=True).first.wait_for(state='attached',timeout=20000)
+                  lst=links(page,'자원봉사.*터전|봉사활동 찾기|활동기관 안내')
+                  report('dovol_home',{'status':status,'title':page.title(),'links':lst[:25]})
+                  matches=[x for x in lst if re.search('자원봉사.*터전',x['text'],re.I)]
+                  if matches:
+                      u=safe_link(matches[0],page)
+                      if u: status=navigate(page,u)
+                      else:
+                          menu=page.get_by_text('활동기관 안내',exact=True).first
+                          if menu.is_visible(): menu.hover()
+                          target=page.get_by_text(matches[0]['text'],exact=True).first
+                          if target.is_visible(): target.click(timeout=10000)
+                          else: raise RuntimeError('directory link not visible after menu hover')
+                      page.locator('body').wait_for(timeout=12000)
+                      report('dovol_directory',{'status':status,'url':page.url,'title':page.title(),'controls':forms(page)[:50]})
+                      search(page,'dovol_directory')
+                  else: report('dovol_directory_unavailable',{'reason':'no verified link'})
+              except Exception as e: report('dovol_error',str(e)[:800])
+              try:
+                  status=navigate(page,'https://www.1365.go.kr/vols/main.do')
+                  lst=links(page,'봉사활동|수요처')
+                  report('1365_home',{'status':status,'url':page.url,'title':page.title(),'links':lst[:25]})
+                  matches=[x for x in lst if re.fullmatch('시간인증봉사|봉사활동 참여|봉사활동 찾기',x['text'])]
+                  if matches:
+                      u=safe_link(matches[0],page)
+                      if u:
+                          status=navigate(page,u)
+                          report('1365_search_page',{'status':status,'url':page.url,'title':page.title(),'controls':forms(page)[:50]})
+                          search(page,'1365_search')
+              except Exception as e: report('1365_error',str(e)[:800])
+              browser.close()
+          pathlib.Path('evidence/directory-report.json').write_text(json.dumps(out,ensure_ascii=False,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: directory-evidence
+          path: evidence/
+          retention-days: 7
