@@ -1,0 +1,68 @@
+name: Download official VMS center dataset
+on:
+  push:
+    branches: ['research/public-data-20261225']
+    paths: ['.github/workflows/public-vms-dataset.yml']
+permissions:
+  contents: read
+jobs:
+  retrieve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - run: pip install playwright && playwright install --with-deps chromium
+      - name: Download and validate VMS center CSV
+        run: |
+          mkdir -p evidence
+          python - <<'PY'
+          from playwright.sync_api import sync_playwright
+          import csv,io,json,hashlib,pathlib,re,unicodedata
+          out={}
+          target='https://www.data.go.kr/data/15029658/fileData.do'
+          def norm(s): return re.sub(r'[^0-9a-z가-힣]','',unicodedata.normalize('NFKC',s).lower())
+          with sync_playwright() as p:
+              b=p.chromium.launch()
+              page=b.new_page(accept_downloads=True,locale='ko-KR')
+              try:
+                  res=page.goto(target,wait_until='domcontentloaded',timeout=45000)
+                  body=page.locator('body').inner_text(timeout=15000)
+                  out['page']={'status':res.status if res else None,'title':page.title(),'date20260918':'20260918' in body or '2026-09-18' in body}
+                  print('page',json.dumps(out['page'],ensure_ascii=False),flush=True)
+                  if '사회복지자원봉사 관리센터' not in body or re.search('로봇이 아닙니다|CAPTCHA',body,re.I): raise RuntimeError('not a confirmed public dataset screen')
+                  d=page.get_by_text('다운로드',exact=True)
+                  visible=[d.nth(i) for i in range(d.count()) if d.nth(i).is_visible()]
+                  if len(visible)!=1: raise RuntimeError('ambiguous download button')
+                  with page.expect_download(timeout=35000) as info:
+                      visible[0].click(timeout=10000)
+                  dl=info.value
+                  f=pathlib.Path('evidence/vms-center-20260918.csv')
+                  dl.save_as(f);raw=f.read_bytes()
+                  print('download',dl.suggested_filename,len(raw),flush=True)
+                  for enc in ('utf-8-sig','cp949','euc-kr'):
+                      try:
+                          reader=csv.DictReader(io.StringIO(raw.decode(enc)))
+                          if not reader.fieldnames:continue
+                          name=next((k for k in reader.fieldnames if '관리센터명' in k.replace(' ','')),None)
+                          if not name:continue
+                          rows=list(reader)
+                          if len(rows)<1000:continue
+                          hits=[r for r in rows if any(t in norm(r.get(name,'')) for t in ('펀그라운드','funground','남양주도시공사','도농공원','다산청소년','청소년다산'))]
+                          out['csv']={'file':dl.suggested_filename,'rows':len(rows),'columns':reader.fieldnames,'bytes':len(raw),'encoding':enc,'sha256':hashlib.sha256(raw).hexdigest(),'matches':hits,'exact_dasan_funground_count':sum(any(term in norm(r.get(name,'')) for term in ('펀그라운드다산','다산펀그라운드')) for r in rows)}
+                          print('csv',json.dumps(out['csv'],ensure_ascii=False),flush=True)
+                          break
+                      except (UnicodeError,csv.Error):pass
+                  if 'csv' not in out:
+                      f.unlink();raise RuntimeError('download is not expected CSV')
+              except Exception as e:
+                  out['error']=str(e)[:1000];print('error',out['error'],flush=True)
+              b.close()
+          pathlib.Path('evidence/vms-report.json').write_text(json.dumps(out,ensure_ascii=False,indent=2),encoding='utf-8')
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: vms-public-csv-evidence
+          path: evidence/
+          retention-days: 7
