@@ -1,0 +1,103 @@
+name: Verify official volunteer facility search
+on:
+  push:
+    branches: ['research/public-data-20261225']
+    paths: ['.github/workflows/public-facility-search.yml']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - run: pip install playwright && playwright install --with-deps chromium
+      - name: Read public facility searches
+        run: |
+          mkdir -p evidence
+          python - <<'PY'
+          from playwright.sync_api import sync_playwright
+          import json,re,pathlib
+          from urllib.parse import urljoin,urlparse
+          out={}
+          def report(key,val):
+              out[key]=val;print(key,json.dumps(val,ensure_ascii=False),flush=True)
+          def go(page,url):
+              res=page.goto(url,wait_until='domcontentloaded',timeout=40000)
+              page.locator('body').wait_for()
+              return res.status if res else None
+          def links(page):
+              return [x for x in page.locator('a').evaluate_all("(es)=>es.map(e=>({text:e.textContent.trim(),href:e.getAttribute('href')}))") if re.search('터전|수요처|활동기관정보',x['text'],re.I)]
+          def controls(page):
+              return page.locator("input:not([type=hidden]),select,button").evaluate_all("(els)=>els.filter(e=>e.getClientRects().length).map(e=>({type:e.type,tag:e.tagName,name:e.name,id:e.id,placeholder:e.placeholder,title:e.title,text:e.tagName==='BUTTON'?e.textContent.trim().slice(0,80):undefined,value:e.type==='submit'?e.value:undefined,options:e.tagName==='SELECT'?Array.from(e.options).map(o=>o.textContent.trim()).slice(0,30):undefined}))")
+          def search(page,key):
+              report(key+'_controls',controls(page)[:50])
+              fields=page.locator('input[type=text]:visible,input[type=search]:visible')
+              candidates=[]
+              for i in range(fields.count()):
+                  f=fields.nth(i)
+                  label=' '.join(f.get_attribute(a) or '' for a in ('name','id','title','placeholder','aria-label'))
+                  if re.search('터전|기관|수요처|검색어|keyword|srch|search|dntt|fclty',label,re.I): candidates.append((f,label))
+              if len(candidates)!=1:
+                  strong=[v for v in candidates if re.search('터전명|기관명|수요처명|dnttNm|fcltyNm',v[1],re.I)]
+                  if len(strong)==1: candidates=strong
+              if len(candidates)!=1:
+                  report(key+'_not_searched',{'candidate_count':len(candidates),'reason':'search field ambiguous'});return
+              f,label=candidates[0]
+              btn=page.get_by_role('button',name='검색',exact=True)
+              if btn.count()!=1 or not btn.first.is_visible():
+                  btn=page.locator('input[type=submit][value=검색]:visible')
+              if btn.count()!=1 or not btn.first.is_visible():
+                  btn=page.get_by_text('검색',exact=True)
+              if btn.count()!=1 or not btn.first.is_visible():
+                  report(key+'_not_searched',{'reason':'search control ambiguous'});return
+              f.fill('펀그라운드');report(key+'_query',{'field':label,'value':f.input_value()})
+              btn.first.click(timeout=12000)
+              try: page.wait_for_load_state('networkidle',timeout=18000)
+              except Exception: pass
+              body=page.locator('body').inner_text(timeout=15000)
+              report(key+'_result',{'url':page.url,'title':page.title(),'relevant':[x[:250] for x in body.splitlines() if re.search('펀그라운드|총.*건|검색결과|검색 결과|조회.*없|등록.*없|남양주',x)][:50],'table_rows':page.locator('tbody tr').count()})
+          with sync_playwright() as p:
+              b=p.chromium.launch()
+              ctx=b.new_context(locale='ko-KR')
+              page=ctx.new_page()
+              try:
+                  s=go(page,'https://www.1365.go.kr/vols/P9140/srvcinfo/volsDnttInfo.do')
+                  report('1365_facility',{'status':s,'title':page.title(),'url':page.url})
+                  search(page,'1365')
+              except Exception as e: report('1365_facility_error',str(e)[:800])
+              try:
+                  s=go(page,'https://youth.go.kr/youth/')
+                  lst=links(page)
+                  report('dovol_links',lst[:25])
+                  matching=[x for x in lst if re.search('자원봉사.*터전',x['text'],re.I)]
+                  if matching:
+                      h=matching[0]['href'] or ''
+                      if h and not h.startswith(('javascript:','#')):
+                          u=urljoin(page.url,h)
+                          if urlparse(u).hostname in ('youth.go.kr','www.youth.go.kr') and urlparse(u).scheme=='https':
+                              s=go(page,u)
+                              report('dovol_facility',{'status':s,'title':page.title(),'url':page.url})
+                              search(page,'dovol')
+                      else:
+                          target=page.get_by_text(matching[0]['text'],exact=True).first
+                          if not target.is_visible():
+                              menu=page.get_by_text('활동기관 안내',exact=True).first
+                              if menu.is_visible(): menu.hover()
+                          if target.is_visible():
+                              target.click(timeout=10000)
+                              page.locator('body').wait_for()
+                              report('dovol_facility',{'title':page.title(),'url':page.url})
+                              search(page,'dovol')
+                          else: report('dovol_not_searched', 'directory menu hidden')
+              except Exception as e: report('dovol_facility_error',str(e)[:800])
+              b.close()
+          pathlib.Path('evidence/facility-report.json').write_text(json.dumps(out,ensure_ascii=False,indent=2),encoding='utf-8')
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: public-facility-search
+          path: evidence/
+          retention-days: 7
