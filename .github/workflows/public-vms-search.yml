@@ -1,0 +1,58 @@
+name: VMS public volunteer center verification
+on:
+  push:
+    branches: ['research/public-data-20261225']
+    paths: ['.github/workflows/public-vms-search.yml']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - run: pip install playwright && playwright install --with-deps chromium
+      - name: Query public VMS center search
+        run: |
+          mkdir -p evidence
+          python - <<'PY'
+          from playwright.sync_api import sync_playwright
+          import json,pathlib,re
+          out={}
+          def report(k,v):
+              out[k]=v;print(k,json.dumps(v,ensure_ascii=False),flush=True)
+          with sync_playwright() as p:
+              b=p.chromium.launch()
+              page=b.new_page(locale='ko-KR')
+              try:
+                  for fieldname,query in [('name','펀그라운드'),('name','남양주도시공사'),('address','미금로 76')]:
+                      response=page.goto('https://www.vms.or.kr/partspace/inquiry.do',wait_until='domcontentloaded',timeout=40000)
+                      center=page.get_by_placeholder('예) 복지관',exact=True)
+                      address=page.get_by_placeholder('예) 역삼동',exact=True)
+                      f=page.locator('form').filter(has=center)
+                      if f.count()!=1: raise RuntimeError('public search form is ambiguous')
+                      print('page',response.status if response else None,page.title(),flush=True)
+                      (center if fieldname=='name' else address).fill(query)
+                      btn=f.get_by_text('검색',exact=True)
+                      if btn.count()!=1 or not btn.first.is_visible():
+                          btn=f.get_by_role('button',name='검색',exact=True)
+                      if btn.count()!=1 or not btn.first.is_visible():
+                          report('controls',f.locator('a,button,input').evaluate_all("(es)=>es.filter(e=>e.getClientRects().length).map(e=>({tag:e.tagName,id:e.id,name:e.name,type:e.type,text:e.textContent.trim().slice(0,80),value:e.type==='submit'?e.value:undefined}))"))
+                          raise RuntimeError('unique public search button not found')
+                      report('query_'+query,{'name':center.input_value(),'address':address.input_value()})
+                      btn.first.click(timeout=12000)
+                      try: page.wait_for_load_state('networkidle',timeout=15000)
+                      except Exception: pass
+                      body=page.locator('body').inner_text(timeout=15000)
+                      report('result_'+query,{'title':page.title(),'lines':[l[:250] for l in body.splitlines() if re.search('총.*건|없습니다|검색결과|펀그라운드|남양주도시공사|미금로.?76|남양주',l)][:40]})
+              except Exception as e: report('error',str(e)[:1000])
+              b.close()
+          pathlib.Path('evidence/vms-report.json').write_text(json.dumps(out,ensure_ascii=False,indent=2),encoding='utf-8')
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: vms-evidence
+          path: evidence/
+          retention-days: 7
